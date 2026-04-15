@@ -407,7 +407,7 @@ func gatewayHasPendingWAFBundle(gr *graph.Graph, gw *graph.Gateway) bool {
 					RouteType:      routeTypeForKind(ref.Kind),
 				}
 				route, exists := gr.Routes[routeKey]
-				if !exists {
+				if !exists || !route.Valid {
 					continue
 				}
 				for _, parentRef := range route.ParentRefs {
@@ -748,9 +748,15 @@ func (h *eventHandlerImpl) parseAndCaptureEvent(ctx context.Context, logger logr
 		h.cfg.processor.CaptureDeleteChange(e.Type, e.NamespacedName)
 	case events.WAFBundleReconcileEvent:
 		logger.V(1).Info("WAF bundle now available, triggering re-reconcile", "policy", e.PolicyNsName)
-		// No state capture needed. The bundle is now in wafPollerManager.GetLatestBundles()
-		// and will be picked up by mergedWAFBundles() on the next processor.Process() call,
-		// which always runs after parseAndCaptureEvent returns.
+		// Capture a change so the processor is marked dirty and Process() performs a graph
+		// rebuild. Without this, if this event is the only item in the batch, Process() returns
+		// nil (clusterStateChanged=false) and the pending Gateway is never unblocked.
+		h.cfg.processor.CaptureUpsertChange(&ngfAPI.WAFGatewayBindingPolicy{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: e.PolicyNsName.Namespace,
+				Name:      e.PolicyNsName.Name,
+			},
+		})
 	default:
 		panic(fmt.Errorf("unknown event type %T", e))
 	}

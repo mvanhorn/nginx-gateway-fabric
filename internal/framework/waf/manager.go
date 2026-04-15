@@ -213,7 +213,6 @@ func (m *Manager) recordPollResult(policyNsName types.NamespacedName, bundleKey 
 // the event loop so a pending Gateway config push is re-triggered immediately.
 func (m *Manager) cacheBundleUpdate(bundleKey graph.WAFBundleKey, data []byte, checksum string) {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 
 	_, alreadyCached := m.bundleCache[bundleKey]
 
@@ -222,18 +221,26 @@ func (m *Manager) cacheBundleUpdate(bundleKey graph.WAFBundleKey, data []byte, c
 		Checksum: checksum,
 	}
 
-	// If this is the first time the bundle has been fetched, the policy may have been in
-	// BundlePending state. Inject a reconcile event so sendNginxConfig re-runs and the
-	// Gateway config push proceeds now that the bundle is available.
+	// Capture event details while holding the lock, then release before sending.
+	var event *events.WAFBundleReconcileEvent
 	if !alreadyCached {
 		if policyNsName, ok := m.bundleKeyToPolicy[bundleKey]; ok && m.eventCh != nil {
-			select {
-			case m.eventCh <- events.WAFBundleReconcileEvent{PolicyNsName: policyNsName}:
-			default:
-				// Channel full — the next normal reconcile will pick up the bundle via
-				// mergedWAFBundles(). No operator action required.
-			}
+			event = &events.WAFBundleReconcileEvent{PolicyNsName: policyNsName}
 		}
+	}
+
+	m.mu.Unlock()
+
+	// If this is the first time the bundle has been fetched, the policy may have been in
+	// BundlePending state. Send a reconcile event so sendNginxConfig re-runs and the
+	// Gateway config push proceeds now that the bundle is available.
+	// This is done in a goroutine after releasing the lock to avoid blocking the poller
+	// while the event loop is busy.
+	if event != nil {
+		evt := *event
+		go func() {
+			m.eventCh <- evt
+		}()
 	}
 }
 
