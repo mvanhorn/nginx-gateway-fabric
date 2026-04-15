@@ -81,7 +81,12 @@ type ManagerConfig struct {
 }
 
 // NewManager creates a new Manager.
+// It panics if EventCh is set without Ctx, as the event-injection goroutine requires
+// a context to avoid leaking on shutdown.
 func NewManager(cfg ManagerConfig) *Manager {
+	if cfg.EventCh != nil && cfg.Ctx == nil {
+		panic("waf.ManagerConfig: Ctx must be set when EventCh is set")
+	}
 	return &Manager{
 		logger:            cfg.Logger,
 		fetcher:           cfg.Fetcher,
@@ -94,14 +99,6 @@ func NewManager(cfg ManagerConfig) *Manager {
 		eventCh:           cfg.EventCh,
 		ctx:               cfg.Ctx,
 	}
-}
-
-// rootCtx returns the manager's root context, falling back to context.Background() if none was provided.
-func (m *Manager) rootCtx() context.Context {
-	if m.ctx != nil {
-		return m.ctx
-	}
-	return context.Background()
 }
 
 // PollerConfig contains configuration for reconciling a poller.
@@ -253,7 +250,7 @@ func (m *Manager) cacheBundleUpdate(bundleKey graph.WAFBundleKey, data []byte, c
 	// escape hatch so the goroutine does not leak on shutdown.
 	if event != nil {
 		evt := *event
-		ctx := m.rootCtx()
+		ctx := m.ctx
 		go func() {
 			select {
 			case m.eventCh <- evt:

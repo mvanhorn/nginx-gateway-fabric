@@ -1816,16 +1816,26 @@ func TestGatewayHasPendingWAFBundle(t *testing.T) {
 		DeploymentName: types.NamespacedName{Namespace: "default", Name: "nginx-dep"},
 	}
 
-	makeWAFPolicy := func(pending bool, targetKind gatewayv1.Kind, targetNsName types.NamespacedName) *graph.Policy {
+	makeWAFPolicy := func(
+		pending bool,
+		targetKind gatewayv1.Kind,
+		targetNsName types.NamespacedName,
+		invalidForGateways ...types.NamespacedName,
+	) *graph.Policy {
 		var wafState *graph.PolicyWAFState
 		if pending {
 			wafState = &graph.PolicyWAFState{BundlePending: true}
 		} else {
 			wafState = &graph.PolicyWAFState{BundlePending: false}
 		}
+		invalid := make(map[types.NamespacedName]struct{}, len(invalidForGateways))
+		for _, ns := range invalidForGateways {
+			invalid[ns] = struct{}{}
+		}
 		return &graph.Policy{
-			Source:   &ngfAPI.WAFGatewayBindingPolicy{},
-			WAFState: wafState,
+			Source:             &ngfAPI.WAFGatewayBindingPolicy{},
+			WAFState:           wafState,
+			InvalidForGateways: invalid,
 			TargetRefs: []graph.PolicyTargetRef{
 				{Kind: targetKind, Nsname: targetNsName},
 			},
@@ -1892,6 +1902,35 @@ func TestGatewayHasPendingWAFBundle(t *testing.T) {
 					Source:     &ngfAPI.WAFGatewayBindingPolicy{},
 					WAFState:   nil,
 					TargetRefs: []graph.PolicyTargetRef{{Kind: kinds.Gateway, Nsname: gwNsName}},
+				},
+			},
+			expPending: false,
+		},
+		{
+			name: "pending policy with gateway in InvalidForGateways returns false",
+			policies: map[graph.PolicyKey]*graph.Policy{
+				wafPolicyKey("waf"): makeWAFPolicy(true, kinds.Gateway, gwNsName, gwNsName),
+			},
+			expPending: false,
+		},
+		{
+			name: "pending policy via route with gateway in InvalidForGateways returns false",
+			policies: map[graph.PolicyKey]*graph.Policy{
+				wafPolicyKey("waf"): makeWAFPolicy(
+					true, kinds.HTTPRoute,
+					types.NamespacedName{Namespace: "default", Name: "my-route"},
+					gwNsName,
+				),
+			},
+			routes: map[graph.RouteKey]*graph.L7Route{
+				{
+					NamespacedName: types.NamespacedName{Namespace: "default", Name: "my-route"},
+					RouteType:      graph.RouteTypeHTTP,
+				}: {
+					Valid: true,
+					ParentRefs: []graph.ParentRef{
+						{Gateway: &graph.ParentRefGateway{NamespacedName: gwNsName}},
+					},
 				},
 			},
 			expPending: false,

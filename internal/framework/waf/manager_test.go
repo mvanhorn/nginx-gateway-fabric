@@ -690,6 +690,7 @@ func TestManager_cacheBundleUpdateInjectsReconcileEvent(t *testing.T) {
 			Fetcher:     &fetchfakes.FakeFetcher{},
 			Deployments: &agentfakes.FakeDeploymentStorer{},
 			EventCh:     eventCh,
+			Ctx:         context.Background(),
 		})
 
 		mgr.bundleKeyToPolicy[bundleKey] = policyNsName
@@ -709,15 +710,16 @@ func TestManager_cacheBundleUpdateInjectsReconcileEvent(t *testing.T) {
 			Fetcher:     &fetchfakes.FakeFetcher{},
 			Deployments: &agentfakes.FakeDeploymentStorer{},
 			EventCh:     eventCh,
+			Ctx:         context.Background(),
 		})
 
 		mgr.bundleKeyToPolicy[bundleKey] = policyNsName
 
 		mgr.cacheBundleUpdate(bundleKey, []byte("data-v1"), "checksum-v1")
-		// Wait for the first event to arrive before checking no second event is sent.
-		g.Eventually(eventCh).Should(HaveLen(1))
+		// Wait for and consume the first event before checking no second event is sent.
+		g.Eventually(eventCh).Should(Receive())
 		mgr.cacheBundleUpdate(bundleKey, []byte("data-v2"), "checksum-v2")
-		g.Consistently(eventCh).Should(HaveLen(1))
+		g.Consistently(eventCh).ShouldNot(Receive())
 	})
 
 	t.Run("does not inject event when eventCh is nil", func(t *testing.T) {
@@ -735,6 +737,20 @@ func TestManager_cacheBundleUpdateInjectsReconcileEvent(t *testing.T) {
 		mgr.cacheBundleUpdate(bundleKey, []byte("data"), "checksum")
 	})
 
+	t.Run("panics when EventCh is set without Ctx", func(t *testing.T) {
+		t.Parallel()
+		g := NewWithT(t)
+
+		g.Expect(func() {
+			NewManager(ManagerConfig{
+				Logger:      logr.Discard(),
+				Fetcher:     &fetchfakes.FakeFetcher{},
+				Deployments: &agentfakes.FakeDeploymentStorer{},
+				EventCh:     make(chan any, 1),
+			})
+		}).To(Panic())
+	})
+
 	t.Run("does not inject event when bundle key has no policy mapping", func(t *testing.T) {
 		t.Parallel()
 		g := NewWithT(t)
@@ -745,6 +761,7 @@ func TestManager_cacheBundleUpdateInjectsReconcileEvent(t *testing.T) {
 			Fetcher:     &fetchfakes.FakeFetcher{},
 			Deployments: &agentfakes.FakeDeploymentStorer{},
 			EventCh:     eventCh,
+			Ctx:         context.Background(),
 		})
 
 		// No entry in bundleKeyToPolicy.
