@@ -663,7 +663,7 @@ var _ = Describe("eventHandler", func() {
 		Expect(handler.GetLatestConfiguration()).To(BeEmpty())
 	})
 
-	It("should handle WAFBundleReconcileEvent without panicking", func() {
+	It("should handle WAFBundleReconcileEvent without panicking and mark processor dirty", func() {
 		e := events.WAFBundleReconcileEvent{
 			PolicyNsName: types.NamespacedName{Namespace: "default", Name: "my-waf-policy"},
 		}
@@ -674,6 +674,7 @@ var _ = Describe("eventHandler", func() {
 		}
 
 		Expect(handle).ShouldNot(Panic())
+		Expect(fakeProcessor.ForceRebuildCallCount()).To(Equal(1))
 	})
 
 	It("should process events with volume mounts from Deployment", func() {

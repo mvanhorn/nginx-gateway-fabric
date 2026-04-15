@@ -748,15 +748,12 @@ func (h *eventHandlerImpl) parseAndCaptureEvent(ctx context.Context, logger logr
 		h.cfg.processor.CaptureDeleteChange(e.Type, e.NamespacedName)
 	case events.WAFBundleReconcileEvent:
 		logger.V(1).Info("WAF bundle now available, triggering re-reconcile", "policy", e.PolicyNsName)
-		// Capture a change so the processor is marked dirty and Process() performs a graph
-		// rebuild. Without this, if this event is the only item in the batch, Process() returns
-		// nil (clusterStateChanged=false) and the pending Gateway is never unblocked.
-		h.cfg.processor.CaptureUpsertChange(&ngfAPI.WAFGatewayBindingPolicy{
-			ObjectMeta: metav1.ObjectMeta{
-				Namespace: e.PolicyNsName.Namespace,
-				Name:      e.PolicyNsName.Name,
-			},
-		})
+		// Mark the processor dirty so Process() performs a graph rebuild even if this is the
+		// only event in the batch. Without this, clusterStateChanged=false causes Process() to
+		// return nil and the pending Gateway is never unblocked.
+		// We do not call CaptureUpsertChange here because that would overwrite the real policy
+		// object in cluster state with a metadata-only stub, corrupting the next graph build.
+		h.cfg.processor.ForceRebuild()
 	default:
 		panic(fmt.Errorf("unknown event type %T", e))
 	}

@@ -56,8 +56,10 @@ type Manager struct {
 	// A WAFBundleReconcileEvent is sent when a previously-pending bundle is first fetched successfully,
 	// triggering an immediate re-reconcile so the Gateway config push can proceed.
 	eventCh chan<- any
-	logger  logr.Logger
-	mu      sync.RWMutex
+	// ctx is the root context for the manager, used to cancel goroutines on shutdown.
+	ctx    context.Context
+	logger logr.Logger
+	mu     sync.RWMutex
 }
 
 // pollerEntry holds a poller and its cancellation function.
@@ -72,7 +74,10 @@ type ManagerConfig struct {
 	Deployments    agent.DeploymentStorer
 	StatusCallback func(targets []types.NamespacedName)
 	EventCh        chan<- any
-	Logger         logr.Logger
+	// Ctx is the root context for the manager lifetime.
+	// It is used to cancel goroutines that inject events into the event loop on shutdown.
+	Ctx    context.Context
+	Logger logr.Logger
 }
 
 // NewManager creates a new Manager.
@@ -87,7 +92,16 @@ func NewManager(cfg ManagerConfig) *Manager {
 		bundleKeyToPolicy: make(map[graph.WAFBundleKey]types.NamespacedName),
 		statusCallback:    cfg.StatusCallback,
 		eventCh:           cfg.EventCh,
+		ctx:               cfg.Ctx,
 	}
+}
+
+// rootCtx returns the manager's root context, falling back to context.Background() if none was provided.
+func (m *Manager) rootCtx() context.Context {
+	if m.ctx != nil {
+		return m.ctx
+	}
+	return context.Background()
 }
 
 // PollerConfig contains configuration for reconciling a poller.
@@ -235,11 +249,16 @@ func (m *Manager) cacheBundleUpdate(bundleKey graph.WAFBundleKey, data []byte, c
 	// BundlePending state. Send a reconcile event so sendNginxConfig re-runs and the
 	// Gateway config push proceeds now that the bundle is available.
 	// This is done in a goroutine after releasing the lock to avoid blocking the poller
-	// while the event loop is busy.
+	// while the event loop is busy. The manager's root context is used as a cancellation
+	// escape hatch so the goroutine does not leak on shutdown.
 	if event != nil {
 		evt := *event
+		ctx := m.rootCtx()
 		go func() {
-			m.eventCh <- evt
+			select {
+			case m.eventCh <- evt:
+			case <-ctx.Done():
+			}
 		}()
 	}
 }
