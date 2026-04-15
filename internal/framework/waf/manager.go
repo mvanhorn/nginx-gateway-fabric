@@ -146,6 +146,7 @@ func (m *Manager) startPoller(ctx context.Context, cfg PollerConfig) {
 		m.logger.V(1).Info("Stopping existing poller before starting new one", "policy", cfg.PolicyNsName)
 		entry.cancel()
 		delete(m.pollErrors, cfg.PolicyNsName)
+		m.clearBundleCacheLocked(entry.poller)
 	}
 
 	pollerCtx, cancel := context.WithCancel(ctx) //nolint:gosec // Cancel is handled externally to this function
@@ -220,8 +221,12 @@ func (m *Manager) recordPollResult(policyNsName types.NamespacedName, bundleKey 
 // cacheBundleUpdate stores the latest successfully polled bundle data in the manager's cache.
 // This is called by pollers when they detect a changed bundle, ensuring the freshest data
 // is available for graph rebuild stale-bundle fallback.
-// On the first successful fetch for a bundle key, a WAFBundleReconcileEvent is injected into
-// the event loop so a pending Gateway config push is re-triggered immediately.
+// On the first time a bundle key appears in this manager's cache, a WAFBundleReconcileEvent
+// is injected into the event loop to trigger an immediate graph rebuild.
+// Note: this fires on any first-cache event, including after a poller restart that cleared the
+// cache — not only when the policy was previously in BundlePending state. A spurious reconcile
+// event in that case is harmless: it triggers an unnecessary graph rebuild but causes no
+// incorrect behavior.
 func (m *Manager) cacheBundleUpdate(bundleKey graph.WAFBundleKey, data []byte, checksum string) {
 	m.mu.Lock()
 
@@ -242,13 +247,10 @@ func (m *Manager) cacheBundleUpdate(bundleKey graph.WAFBundleKey, data []byte, c
 
 	m.mu.Unlock()
 
-	// If this is the first time the bundle has been fetched, the policy may have been in
-	// BundlePending state. Send a reconcile event so sendNginxConfig re-runs and the
-	// Gateway config push proceeds now that the bundle is available.
-	// The send is done after releasing the lock so other manager operations are not blocked
-	// on the mutex while waiting for the event loop. The manager's root context is used as
-	// a cancellation escape hatch so a slow event loop cannot block the poller indefinitely
-	// on shutdown.
+	// Send the reconcile event after releasing the lock so other manager operations are not
+	// blocked on the mutex while waiting for the event loop. The manager's root context is
+	// used as a cancellation escape hatch so a slow event loop cannot block the poller
+	// indefinitely on shutdown.
 	if event != nil {
 		select {
 		case m.eventCh <- *event:
