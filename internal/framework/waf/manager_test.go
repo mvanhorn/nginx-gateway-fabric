@@ -697,7 +697,7 @@ func TestManager_cacheBundleUpdateInjectsReconcileEvent(t *testing.T) {
 
 		mgr.cacheBundleUpdate(bundleKey, []byte("data"), "checksum")
 
-		g.Eventually(eventCh).Should(Receive(Equal(events.WAFBundleReconcileEvent{PolicyNsName: policyNsName})))
+		g.Expect(eventCh).To(Receive(Equal(events.WAFBundleReconcileEvent{PolicyNsName: policyNsName})))
 	})
 
 	t.Run("does not inject event on subsequent fetches for the same key", func(t *testing.T) {
@@ -716,8 +716,8 @@ func TestManager_cacheBundleUpdateInjectsReconcileEvent(t *testing.T) {
 		mgr.bundleKeyToPolicy[bundleKey] = policyNsName
 
 		mgr.cacheBundleUpdate(bundleKey, []byte("data-v1"), "checksum-v1")
-		// Wait for and consume the first event before checking no second event is sent.
-		g.Eventually(eventCh).Should(Receive())
+		// Consume the first event, then verify no second event is sent.
+		g.Expect(eventCh).To(Receive())
 		mgr.cacheBundleUpdate(bundleKey, []byte("data-v2"), "checksum-v2")
 		g.Consistently(eventCh).ShouldNot(Receive())
 	})

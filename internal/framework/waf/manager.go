@@ -245,18 +245,15 @@ func (m *Manager) cacheBundleUpdate(bundleKey graph.WAFBundleKey, data []byte, c
 	// If this is the first time the bundle has been fetched, the policy may have been in
 	// BundlePending state. Send a reconcile event so sendNginxConfig re-runs and the
 	// Gateway config push proceeds now that the bundle is available.
-	// This is done in a goroutine after releasing the lock to avoid blocking the poller
-	// while the event loop is busy. The manager's root context is used as a cancellation
-	// escape hatch so the goroutine does not leak on shutdown.
+	// The send is done after releasing the lock so other manager operations are not blocked
+	// on the mutex while waiting for the event loop. The manager's root context is used as
+	// a cancellation escape hatch so a slow event loop cannot block the poller indefinitely
+	// on shutdown.
 	if event != nil {
-		evt := *event
-		ctx := m.ctx
-		go func() {
-			select {
-			case m.eventCh <- evt:
-			case <-ctx.Done():
-			}
-		}()
+		select {
+		case m.eventCh <- *event:
+		case <-m.ctx.Done():
+		}
 	}
 }
 
