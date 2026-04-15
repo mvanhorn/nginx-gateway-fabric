@@ -191,7 +191,7 @@ func StartManager(cfg config.Config) error {
 		return err
 	}
 
-	wafPollerManager = createWAFPollerManager(cfg, wafFetcher, nginxUpdater, statusQueue)
+	wafPollerManager = createWAFPollerManager(cfg, wafFetcher, nginxUpdater, statusQueue, eventCh)
 
 	eventHandler := newEventHandlerImpl(eventHandlerConfig{
 		ctx:              ctx,
@@ -361,6 +361,7 @@ func createWAFPollerManager(
 	wafFetcher fetch.Fetcher,
 	nginxUpdater *agent.NginxUpdaterImpl,
 	statusQueue *status.Queue,
+	eventCh chan<- any,
 ) wafpolling.PollerManager {
 	if !cfg.Plus {
 		return nil
@@ -370,6 +371,7 @@ func createWAFPollerManager(
 		Logger:      cfg.Logger.WithName("wafPollingManager"),
 		Fetcher:     wafFetcher,
 		Deployments: nginxUpdater.NginxDeployments,
+		EventCh:     eventCh,
 		StatusCallback: func(targets []types.NamespacedName) {
 			for _, nsName := range targets {
 				dep := nginxUpdater.NginxDeployments.Get(nsName)

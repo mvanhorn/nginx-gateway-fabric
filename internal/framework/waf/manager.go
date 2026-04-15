@@ -10,6 +10,7 @@ import (
 
 	"github.com/nginx/nginx-gateway-fabric/v2/internal/controller/nginx/agent"
 	"github.com/nginx/nginx-gateway-fabric/v2/internal/controller/state/graph"
+	"github.com/nginx/nginx-gateway-fabric/v2/internal/framework/events"
 	"github.com/nginx/nginx-gateway-fabric/v2/internal/framework/fetch"
 )
 
@@ -42,14 +43,21 @@ type PollerManager interface {
 // Manager manages the lifecycle of all WAF bundle pollers.
 // It creates, tracks, and stops pollers as WAFGatewayBindingPolicies are created, updated, or deleted.
 type Manager struct {
-	fetcher        fetch.Fetcher
-	deployments    agent.DeploymentStorer
-	pollers        map[types.NamespacedName]*pollerEntry
-	pollErrors     map[types.NamespacedName]*PollError
-	bundleCache    map[graph.WAFBundleKey]*graph.WAFBundleData
-	statusCallback func(targets []types.NamespacedName)
-	logger         logr.Logger
-	mu             sync.RWMutex
+	fetcher     fetch.Fetcher
+	deployments agent.DeploymentStorer
+	pollers     map[types.NamespacedName]*pollerEntry
+	pollErrors  map[types.NamespacedName]*PollError
+	bundleCache map[graph.WAFBundleKey]*graph.WAFBundleData
+	// bundleKeyToPolicy maps each bundle key to the policy that owns it.
+	// Used to look up the policy namespace/name when injecting a WAFBundleReconcileEvent.
+	bundleKeyToPolicy map[graph.WAFBundleKey]types.NamespacedName
+	statusCallback    func(targets []types.NamespacedName)
+	// eventCh is the send side of the main event loop channel.
+	// A WAFBundleReconcileEvent is sent when a previously-pending bundle is first fetched successfully,
+	// triggering an immediate re-reconcile so the Gateway config push can proceed.
+	eventCh chan<- any
+	logger  logr.Logger
+	mu      sync.RWMutex
 }
 
 // pollerEntry holds a poller and its cancellation function.
@@ -63,19 +71,22 @@ type ManagerConfig struct {
 	Fetcher        fetch.Fetcher
 	Deployments    agent.DeploymentStorer
 	StatusCallback func(targets []types.NamespacedName)
+	EventCh        chan<- any
 	Logger         logr.Logger
 }
 
 // NewManager creates a new Manager.
 func NewManager(cfg ManagerConfig) *Manager {
 	return &Manager{
-		logger:         cfg.Logger,
-		fetcher:        cfg.Fetcher,
-		deployments:    cfg.Deployments,
-		pollers:        make(map[types.NamespacedName]*pollerEntry),
-		pollErrors:     make(map[types.NamespacedName]*PollError),
-		bundleCache:    make(map[graph.WAFBundleKey]*graph.WAFBundleData),
-		statusCallback: cfg.StatusCallback,
+		logger:            cfg.Logger,
+		fetcher:           cfg.Fetcher,
+		deployments:       cfg.Deployments,
+		pollers:           make(map[types.NamespacedName]*pollerEntry),
+		pollErrors:        make(map[types.NamespacedName]*PollError),
+		bundleCache:       make(map[graph.WAFBundleKey]*graph.WAFBundleData),
+		bundleKeyToPolicy: make(map[graph.WAFBundleKey]types.NamespacedName),
+		statusCallback:    cfg.StatusCallback,
+		eventCh:           cfg.EventCh,
 	}
 }
 
@@ -139,6 +150,11 @@ func (m *Manager) startPoller(ctx context.Context, cfg PollerConfig) {
 		}
 	}
 
+	// Record which policy owns each bundle key so cacheBundleUpdate can inject the correct event.
+	for _, src := range cfg.Sources {
+		m.bundleKeyToPolicy[src.BundleKey] = cfg.PolicyNsName
+	}
+
 	poller = newPoller(pollerConfig{
 		logger:               m.logger,
 		policyNsName:         cfg.PolicyNsName,
@@ -193,13 +209,31 @@ func (m *Manager) recordPollResult(policyNsName types.NamespacedName, bundleKey 
 // cacheBundleUpdate stores the latest successfully polled bundle data in the manager's cache.
 // This is called by pollers when they detect a changed bundle, ensuring the freshest data
 // is available for graph rebuild stale-bundle fallback.
+// On the first successful fetch for a bundle key, a WAFBundleReconcileEvent is injected into
+// the event loop so a pending Gateway config push is re-triggered immediately.
 func (m *Manager) cacheBundleUpdate(bundleKey graph.WAFBundleKey, data []byte, checksum string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
+	_, alreadyCached := m.bundleCache[bundleKey]
+
 	m.bundleCache[bundleKey] = &graph.WAFBundleData{
 		Data:     data,
 		Checksum: checksum,
+	}
+
+	// If this is the first time the bundle has been fetched, the policy may have been in
+	// BundlePending state. Inject a reconcile event so sendNginxConfig re-runs and the
+	// Gateway config push proceeds now that the bundle is available.
+	if !alreadyCached {
+		if policyNsName, ok := m.bundleKeyToPolicy[bundleKey]; ok && m.eventCh != nil {
+			select {
+			case m.eventCh <- events.WAFBundleReconcileEvent{PolicyNsName: policyNsName}:
+			default:
+				// Channel full — the next normal reconcile will pick up the bundle via
+				// mergedWAFBundles(). No operator action required.
+			}
+		}
 	}
 }
 
@@ -262,6 +296,7 @@ func (m *Manager) stopAll() {
 	m.pollers = make(map[types.NamespacedName]*pollerEntry)
 	m.pollErrors = make(map[types.NamespacedName]*PollError)
 	m.bundleCache = make(map[graph.WAFBundleKey]*graph.WAFBundleData)
+	m.bundleKeyToPolicy = make(map[graph.WAFBundleKey]types.NamespacedName)
 	m.mu.Unlock()
 
 	for _, entry := range entries {
@@ -271,11 +306,12 @@ func (m *Manager) stopAll() {
 	m.logger.Info("Stopped all WAF pollers", "count", len(entries))
 }
 
-// clearBundleCacheLocked removes cached bundle data for all bundle keys owned by the given poller.
-// Must be called while m.mu is held.
+// clearBundleCacheLocked removes cached bundle data and policy mappings for all bundle keys
+// owned by the given poller. Must be called while m.mu is held.
 func (m *Manager) clearBundleCacheLocked(p *poller) {
 	for _, src := range p.getSources() {
 		delete(m.bundleCache, src.BundleKey)
+		delete(m.bundleKeyToPolicy, src.BundleKey)
 	}
 }
 

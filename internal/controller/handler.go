@@ -229,6 +229,21 @@ func (h *eventHandlerImpl) sendNginxConfig(ctx context.Context, logger logr.Logg
 			return
 		}
 
+		if gatewayHasPendingWAFBundle(gr, gw) {
+			// Fail-closed: a WAF bundle for this Gateway has not yet been fetched.
+			// Withhold the config push rather than serve without WAF protection.
+			// Enqueue a status update so the pending condition is visible to the operator.
+			obj := &status.QueueObject{
+				UpdateType: status.UpdateAll,
+				Deployment: status.Deployment{
+					NamespacedName: gw.DeploymentName,
+					GatewayName:    gw.Source.GetName(),
+				},
+			}
+			h.cfg.statusQueue.Enqueue(obj)
+			continue
+		}
+
 		stopCh := make(chan struct{})
 		deployment := h.cfg.nginxDeployments.GetOrStore(ctx, gw.DeploymentName, gw.Source.GetName(), stopCh)
 		if deployment == nil {
@@ -362,6 +377,48 @@ func (h *eventHandlerImpl) reconcileWAFPollers(ctx context.Context, gr *graph.Gr
 
 	// Stop pollers for policies that are no longer in the graph.
 	h.cfg.wafPollerManager.StopPollersNotIn(activePolicies)
+}
+
+// gatewayHasPendingWAFBundle returns true if any WAFGatewayBindingPolicy that targets this Gateway
+// (directly or via an attached route) has BundlePending=true.
+// When true, the Gateway config push must be withheld to maintain fail-closed posture.
+func gatewayHasPendingWAFBundle(gr *graph.Graph, gw *graph.Gateway) bool {
+	gwNsName := types.NamespacedName{
+		Namespace: gw.Source.GetNamespace(),
+		Name:      gw.Source.GetName(),
+	}
+
+	for key, policy := range gr.NGFPolicies {
+		if key.GVK.Kind != kinds.WAFGatewayBindingPolicy {
+			continue
+		}
+		if policy.WAFState == nil || !policy.WAFState.BundlePending {
+			continue
+		}
+		for _, ref := range policy.TargetRefs {
+			switch ref.Kind {
+			case kinds.Gateway:
+				if ref.Nsname == gwNsName {
+					return true
+				}
+			case kinds.HTTPRoute, kinds.GRPCRoute:
+				routeKey := graph.RouteKey{
+					NamespacedName: ref.Nsname,
+					RouteType:      routeTypeForKind(ref.Kind),
+				}
+				route, exists := gr.Routes[routeKey]
+				if !exists {
+					continue
+				}
+				for _, parentRef := range route.ParentRefs {
+					if parentRef.Gateway != nil && parentRef.Gateway.NamespacedName == gwNsName {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
 }
 
 // collectPolicyTargetDeployments returns the unique set of deployment names that a policy targets.
@@ -689,6 +746,11 @@ func (h *eventHandlerImpl) parseAndCaptureEvent(ctx context.Context, logger logr
 		}
 
 		h.cfg.processor.CaptureDeleteChange(e.Type, e.NamespacedName)
+	case events.WAFBundleReconcileEvent:
+		logger.V(1).Info("WAF bundle now available, triggering re-reconcile", "policy", e.PolicyNsName)
+		// No state capture needed. The bundle is now in wafPollerManager.GetLatestBundles()
+		// and will be picked up by mergedWAFBundles() on the next processor.Process() call,
+		// which always runs after parseAndCaptureEvent returns.
 	default:
 		panic(fmt.Errorf("unknown event type %T", e))
 	}
